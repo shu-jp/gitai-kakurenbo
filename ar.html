@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>擬態かくれんぼ AR版</title>
+<style>
+:root{
+  color-scheme: dark;
+  --ink:#16211f; --panel:rgba(22,33,31,.82); --line:#35493f;
+  --paper:#eef1e6; --muted:#b9c6be; --mark:#ffd23f;
+  --font:"Hiragino Maru Gothic ProN","Hiragino Sans","Yu Gothic","Noto Sans JP",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden}
+body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:15px;line-height:1.5;-webkit-tap-highlight-color:transparent}
+#ui{position:fixed;inset:0;pointer-events:none;display:none}
+#ui.on{display:block}
+#top,#bottom{position:absolute;left:0;right:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;background:var(--panel);pointer-events:auto}
+#top{top:0;justify-content:space-between}
+#bottom{bottom:0;padding-bottom:18px}
+#time{font-family:ui-monospace,Menlo,monospace;font-size:22px;font-variant-numeric:tabular-nums;min-width:4.4em}
+#status{flex:1 1 100%;font-size:14px;color:var(--paper)}
+#status b{color:var(--mark)}
+#big{position:absolute;left:0;right:0;top:42%;text-align:center;font-size:30px;font-weight:900;color:var(--mark);text-shadow:0 2px 8px #000,0 0 3px #000}
+.seg{display:flex;border:1.5px solid var(--line);border-radius:999px;overflow:hidden}
+.seg button{font:inherit;font-weight:700;font-size:13px;color:var(--muted);background:transparent;border:0;padding:6px 11px}
+.seg button[aria-pressed="true"]{background:var(--mark);color:var(--ink)}
+.btn{font:inherit;font-weight:700;font-size:14px;border-radius:11px;border:1.5px solid var(--line);background:var(--ink);color:var(--paper);padding:9px 12px}
+.btn.main{background:var(--mark);border-color:var(--mark);color:var(--ink)}
+.btn[hidden]{display:none}
+#intro{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px;background:var(--ink)}
+#intro[hidden]{display:none}
+#intro h1{font-size:24px;margin:0}
+#intro p{margin:0;max-width:32em;color:var(--muted)}
+#intro .btn{align-self:flex-start;font-size:17px;padding:13px 20px}
+#err{color:#ff6b5e}
+</style>
+</head>
+<body>
+<div id="intro">
+  <h1>擬態かくれんぼ AR版</h1>
+  <p>床や机、壁をゆっくり映すと、見つけた面のどこかに1体がかくれます。歩いて近づいて、見つけたらタップ。</p>
+  <p id="err"></p>
+  <button type="button" class="btn main" id="start">ARを始める</button>
+</div>
+
+<div id="ui">
+  <div id="top">
+    <div id="time">0.0秒</div>
+    <div class="seg" role="group" aria-label="むずかしさ">
+      <button type="button" id="lv-easy" data-lv="easy" aria-pressed="false">やさしい</button>
+      <button type="button" id="lv-normal" data-lv="normal" aria-pressed="true">ふつう</button>
+      <button type="button" id="lv-hard" data-lv="hard" aria-pressed="false">むずい</button>
+    </div>
+    <button type="button" class="btn" id="exit">終了</button>
+  </div>
+  <div id="big"></div>
+  <div id="bottom">
+    <div id="status">床や机をゆっくり映してください</div>
+    <button type="button" class="btn" id="hint" hidden>ヒント +5秒</button>
+    <button type="button" class="btn" id="giveup" hidden>降参</button>
+    <button type="button" class="btn main" id="again" hidden>もう一回かくす</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const NEED = 8;          // かくす前に集める面の点の数
+  const LV = {
+    easy:   {r:.10,  rim:.85, shade:.45, shadow:.55, eye:.95, pow:1.6, open:t => (t % 3000) > 160},
+    normal: {r:.065, rim:.50, shade:.25, shadow:.36, eye:.80, pow:2.2, open:t => (t % 3200) < 1300},
+    hard:   {r:.04,  rim:.28, shade:.12, shadow:.20, eye:.60, pow:3.0, open:t => (t % 3800) < 420}
+  };
+
+  let renderer, scene, camera, session = null, refSpace = null, sources = [];
+  let group, bodyMat, eyeMat, shadowMat, eyes = [];
+  let level = 'normal', cands = [], R = null, phase = 'idle';
+  const viewInv = new THREE.Matrix4(), viewPos = new THREE.Vector3();
+  const tmpM = new THREE.Matrix4(), tmpS = new THREE.Vector3();
+
+  function build(){
+    renderer = new THREE.WebGLRenderer({alpha: true, antialias: true});
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setClearColor(0x000000, 0);
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
+    renderer.domElement.style.display = 'none';
+    document.body.appendChild(renderer.domElement);
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, .01, 30);
+
+    // 透明な体。カメラ映像がそのまま透けるので景色に溶け、ふちの光と陰影だけが手がかりになる
+    bodyMat = new THREE.ShaderMaterial({
+      transparent: true,
+      uniforms: {uRim: {value: .5}, uShade: {value: .25}, uPow: {value: 2.2}, uReveal: {value: 0}},
+      vertexShader: 'varying vec3 vN; varying vec3 vV; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+      fragmentShader: 'uniform float uRim; uniform float uShade; uniform float uPow; uniform float uReveal; varying vec3 vN; varying vec3 vV; void main(){ vec3 n = normalize(vN); float f = pow(1.0 - max(dot(n, normalize(vV)), 0.0), uPow); float up = n.y * 0.5 + 0.5; vec3 col = mix(vec3(0.0), vec3(1.0), f); float a = clamp(f * uRim + (1.0 - up) * uShade * (1.0 - f), 0.0, 1.0); vec3 rc = vec3(1.0, 0.82, 0.25) * (0.55 + 0.45 * up); gl_FragColor = vec4(mix(col, rc, uReveal), mix(a, 1.0, uReveal)); }'
+    });
+    const depthMat = new THREE.MeshBasicMaterial({colorWrite: false});
+    eyeMat = new THREE.MeshBasicMaterial({color: 0x101413, transparent: true, opacity: .8});
+
+    group = new THREE.Group(); group.visible = false; scene.add(group);
+    const sphere = new THREE.SphereGeometry(1, 28, 20);
+    const part = (x, y, z, sx, sy, sz) => {
+      for (const mat of [depthMat, bodyMat]){
+        const m = new THREE.Mesh(sphere, mat);
+        m.position.set(x, y, z); m.scale.set(sx, sy, sz);
+        m.renderOrder = mat === bodyMat ? 2 : 0;
+        group.add(m);
+      }
+    };
+    part(0, .85, 0, 1, .88, 1);            // 体
+    part(-.6, 1.5, 0, .3, .3, .3);         // 耳
+    part(.6, 1.5, 0, .3, .3, .3);
+    part(0, .4, -.95, .22, .22, .22);      // しっぽ
+    for (const x of [-.34, .34]){
+      const e = new THREE.Mesh(sphere, eyeMat);
+      e.position.set(x, .93, .9); e.scale.set(.1, .1, .06); e.renderOrder = 3;
+      group.add(e); eyes.push(e);
+    }
+    // 接地影
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(.55, 'rgba(0,0,0,.55)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+    shadowMat = new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: .36});
+    const sh = new THREE.Mesh(new THREE.PlaneGeometry(3, 3), shadowMat);
+    sh.rotation.x = -Math.PI / 2; sh.position.y = .03; sh.renderOrder = 1;
+    group.add(sh);
+  }
+
+  function inView(p){
+    const v = p.clone().applyMatrix4(viewInv);
+    return v.z < -.1 && Math.abs(v.x / -v.z) < .4 && Math.abs(v.y / -v.z) < .75;
+  }
+
+  function addCandidate(pose){
+    const pos = new THREE.Vector3(), quat = new THREE.Quaternion();
+    tmpM.fromArray(pose.transform.matrix).decompose(pos, quat, tmpS);
+    const d = pos.distanceTo(viewPos);
+    if (d < .4 || d > 4) return;
+    for (const c of cands) if (c.pos.distanceTo(pos) < .25) return;
+    cands.push({pos, quat});
+    if (cands.length > 60) cands.shift();
+  }
+
+  function hide(){
+    const L = LV[level];
+    // いま画面に映っていない点を優先してえらぶ
+    const out = cands.filter(c => !inView(c.pos));
+    const pool = out.length ? out : cands;
+    const c = pool[Math.random() * pool.length | 0];
+    const flat = Math.random() < .25;
+    const yaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.random() * Math.PI * 2);
+    group.position.copy(c.pos);
+    group.quaternion.copy(c.quat).multiply(yaw);
+    group.scale.set(L.r, L.r * (flat ? .6 : 1), L.r);
+    group.visible = true;
+    bodyMat.uniforms.uRim.value = L.rim; bodyMat.uniforms.uShade.value = L.shade;
+    bodyMat.uniforms.uPow.value = L.pow; bodyMat.uniforms.uReveal.value = 0;
+    eyeMat.opacity = L.eye; shadowMat.opacity = L.shadow;
+    const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(c.quat);
+    R = {
+      level, r: L.r, flat, base: group.scale.clone(),
+      center: c.pos.clone().addScaledVector(normal, L.r * .85 * (flat ? .6 : 1)),
+      start: performance.now(), end: 0, penalty: 0, misses: 0, done: false, bigUntil: 0
+    };
+    phase = 'seek';
+    $('hint').hidden = $('giveup').hidden = false; $('again').hidden = true;
+    $('status').textContent = 'かくれました。歩いてさがして、見つけたらタップ';
+    flash('かくれた！');
+  }
+
+  function flash(text){ $('big').textContent = text; if (R) R.bigUntil = performance.now() + 2000; }
+  const elapsed = now => R ? ((R.done ? R.end : now) - R.start) / 1000 + R.penalty : 0;
+
+  function finish(found){
+    R.done = true; R.end = performance.now(); phase = 'done';
+    bodyMat.uniforms.uReveal.value = 1; eyeMat.opacity = 1;
+    const t = elapsed(R.end), rank = t <= 15 ? 'S' : t <= 40 ? 'A' : t <= 90 ? 'B' : 'C';
+    $('status').innerHTML = found
+      ? '見つけた。ランク <b>' + rank + '</b>、ミス ' + R.misses + '回' + (R.flat ? '、ぺたんこポーズ' : '')
+      : '黄色く光っているのが正体です。近くにいなければ「ヒント」の方向へ';
+    $('hint').hidden = found; $('giveup').hidden = true; $('again').hidden = false;
+    if (found) flash('みつけた！');
+  }
+
+  function direction(){
+    const v = R.center.clone().applyMatrix4(viewInv);
+    if (inView(R.center)) return 'この画面の中';
+    if (v.z > 0 || Math.abs(v.x) > Math.abs(v.y) * .6) return v.x > 0 ? '右へ →' : '← 左へ';
+    return v.y > 0 ? '上へ ↑' : '下へ ↓';
+  }
+
+  function onSelect(e){
+    if (phase !== 'seek' || !R) return;
+    const pose = e.frame.getPose(e.inputSource.targetRaySpace, refSpace);
+    if (!pose) return;
+    const o = pose.transform.position, q = pose.transform.orientation;
+    const origin = new THREE.Vector3(o.x, o.y, o.z);
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(new THREE.Quaternion(q.x, q.y, q.z, q.w));
+    const to = R.center.clone().sub(origin), t = to.dot(dir);
+    const miss = to.addScaledVector(dir, -t).length();
+    // 指で押しやすいよう、当たり判定は少し広め
+    if (t > 0 && miss < Math.max(R.r * 1.6, t * .06)) finish(true);
+    else { R.misses++; R.penalty += 3; $('status').textContent = 'はずれ。+3秒'; }
+  }
+
+  function loop(time, frame){
+    if (!frame || !refSpace) return;
+    const vp = frame.getViewerPose(refSpace);
+    if (vp){
+      viewInv.fromArray(vp.transform.inverse.matrix);
+      viewPos.set(vp.transform.position.x, vp.transform.position.y, vp.transform.position.z);
+      for (const s of sources){
+        const res = frame.getHitTestResults(s);
+        if (res.length){ const p = res[0].getPose(refSpace); if (p) addCandidate(p); }
+      }
+    }
+    const now = performance.now();
+    if (phase === 'scan'){
+      $('status').textContent = '床や机、壁をゆっくり映してください（' + Math.min(cands.length, NEED) + '/' + NEED + '）';
+      if (cands.length >= NEED) hide();
+    }
+    if (R){
+      const L = LV[R.level];
+      if (!R.done){
+        const br = 1 + Math.sin(now / 700) * .015;
+        group.scale.copy(R.base).multiplyScalar(br);
+        const open = L.open(now);
+        for (const e of eyes) e.scale.y = open ? .1 : .012;
+      } else {
+        const k = 1 + Math.sin(now / 220) * .06;
+        group.scale.copy(R.base).multiplyScalar(k);
+        for (const e of eyes) e.scale.y = .1;
+      }
+      $('time').textContent = elapsed(now).toFixed(1) + '秒';
+      if (now > R.bigUntil) $('big').textContent = '';
+    }
+    renderer.render(scene, camera);
+  }
+
+  async function start(){
+    $('err').textContent = '';
+    if (!navigator.xr){ $('err').textContent = 'このブラウザはARに対応していません。AndroidのChromeで開いてください。'; return; }
+    let ok = false;
+    try { ok = await navigator.xr.isSessionSupported('immersive-ar'); } catch (_) {}
+    if (!ok){ $('err').textContent = 'この端末ではARを使えません。Google Play 開発者サービス（AR）が入っているか確認してください。'; return; }
+    if (!renderer) build();
+    try {
+      session = await navigator.xr.requestSession('immersive-ar', {
+        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay'], domOverlay: {root: $('ui')}
+      });
+    } catch (err) {
+      $('err').textContent = 'ARを開始できませんでした。カメラを許可して、もう一度押してください。（原因: ' + (err.name || 'Error') + ' / ' + (err.message || '') + '）';
+      return;
+    }
+    renderer.domElement.style.display = '';
+    await renderer.xr.setSession(session);
+    refSpace = renderer.xr.getReferenceSpace();
+    const viewer = await session.requestReferenceSpace('viewer');
+    // 画面中央と上下左右の5方向に面を探す光線を出す
+    const dirs = [[0, 0], [-.3, 0], [.3, 0], [0, -.45], [0, .3]];
+    sources = [];
+    for (const [x, y] of dirs){
+      try {
+        const ray = new XRRay({x: 0, y: 0, z: 0, w: 1}, {x: x, y: y, z: -1, w: 0});
+        sources.push(await session.requestHitTestSource({space: viewer, offsetRay: ray}));
+      } catch (_) {}
+    }
+    if (!sources.length) sources.push(await session.requestHitTestSource({space: viewer}));
+    session.addEventListener('select', onSelect);
+    session.addEventListener('end', () => {
+      session = null; refSpace = null; sources = []; phase = 'idle'; R = null; cands = [];
+      group.visible = false; renderer.setAnimationLoop(null);
+      renderer.domElement.style.display = 'none';
+      $('ui').classList.remove('on'); $('intro').hidden = false;
+    });
+    cands = []; R = null; phase = 'scan'; group.visible = false;
+    $('time').textContent = '0.0秒'; $('big').textContent = '';
+    $('hint').hidden = $('giveup').hidden = $('again').hidden = true;
+    $('intro').hidden = true; $('ui').classList.add('on');
+    renderer.setAnimationLoop(loop);
+  }
+
+  $('start').addEventListener('click', start);
+  $('exit').addEventListener('click', () => { if (session) session.end(); });
+  $('hint').addEventListener('click', () => {
+    if (!R) return;
+    if (!R.done) R.penalty += 5;
+    flash(direction());
+  });
+  $('giveup').addEventListener('click', () => { if (R && !R.done) finish(false); });
+  $('again').addEventListener('click', () => { if (cands.length) hide(); });
+  document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => {
+    level = b.dataset.lv;
+    document.querySelectorAll('.seg button').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+    if (phase === 'seek' || phase === 'done') hide();
+  }));
+  // ボタンを押したときに「はずれタップ」と数えない
+  for (const id of ['top', 'bottom']) $(id).addEventListener('beforexrselect', e => e.preventDefault());
+})();
+</script>
+</body>
+</html>
