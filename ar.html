@@ -61,6 +61,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     <button type="button" class="btn" id="hint" hidden>ヒント +5秒</button>
     <button type="button" class="btn" id="giveup" hidden>降参</button>
     <button type="button" class="btn main" id="again" hidden>もう一回かくす</button>
+    <button type="button" class="btn" id="occ" hidden>物かげ ON</button>
   </div>
 </div>
 
@@ -70,14 +71,22 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
   const $ = id => document.getElementById(id);
   const NEED = 8;          // かくす前に集める面の点の数
   const LV = {
-    easy:   {r:.10,  rim:.85, shade:.45, shadow:.55, eye:.95, pow:1.6, open:t => (t % 3000) > 160},
-    normal: {r:.065, rim:.50, shade:.25, shadow:.36, eye:.80, pow:2.2, open:t => (t % 3200) < 1300},
-    hard:   {r:.04,  rim:.28, shade:.12, shadow:.20, eye:.60, pow:3.0, open:t => (t % 3800) < 420}
+    easy:   {r:.10,  rim:.45, shade:.34, shadow:.45, eye:.95, pow:3.0, open:t => (t % 3000) > 160},
+    normal: {r:.065, rim:.16, shade:.18, shadow:.26, eye:.75, pow:4.0, open:t => (t % 3200) < 1300},
+    hard:   {r:.04,  rim:.06, shade:.09, shadow:.13, eye:.55, pow:5.0, open:t => (t % 3800) < 420}
   };
 
   let renderer, scene, camera, session = null, refSpace = null, sources = [];
   let group, bodyMat, eyeMat, shadowMat, eyes = [];
   let level = 'normal', cands = [], R = null, phase = 'idle';
+  let depthTex = null, depthReady = false, depthWanted = true;
+  // 物かげ判定（実世界の奥行き）を全マテリアルで共有する
+  const D = {
+    uDepth: {value: null}, uDepthUv: {value: new THREE.Matrix4()},
+    uRaw: {value: 0}, uRes: {value: new THREE.Vector2(1, 1)}, uUseDepth: {value: 0}
+  };
+  const VS = 'varying vec3 vN; varying vec3 vV; varying vec2 vUv; varying float vDist; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); vUv = uv; vDist = -mv.z; gl_Position = projectionMatrix * mv; }';
+  const OCC = 'uniform sampler2D uDepth; uniform mat4 uDepthUv; uniform float uRaw; uniform vec2 uRes; uniform float uUseDepth; varying float vDist; bool occluded(){ if (uUseDepth < 0.5) return false; vec2 uv = gl_FragCoord.xy / uRes; vec2 d = (uDepthUv * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy; vec2 p = texture2D(uDepth, d).ra; float m = dot(p, vec2(255.0, 256.0 * 255.0)) * uRaw; return m > 0.0 && m < vDist - 0.06; } ';
   const viewInv = new THREE.Matrix4(), viewPos = new THREE.Vector3();
   const tmpM = new THREE.Matrix4(), tmpS = new THREE.Vector3();
 
@@ -96,12 +105,17 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     // 透明な体。カメラ映像がそのまま透けるので景色に溶け、ふちの光と陰影だけが手がかりになる
     bodyMat = new THREE.ShaderMaterial({
       transparent: true,
-      uniforms: {uRim: {value: .5}, uShade: {value: .25}, uPow: {value: 2.2}, uReveal: {value: 0}},
-      vertexShader: 'varying vec3 vN; varying vec3 vV; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
-      fragmentShader: 'uniform float uRim; uniform float uShade; uniform float uPow; uniform float uReveal; varying vec3 vN; varying vec3 vV; void main(){ vec3 n = normalize(vN); float f = pow(1.0 - max(dot(n, normalize(vV)), 0.0), uPow); float up = n.y * 0.5 + 0.5; vec3 col = mix(vec3(0.0), vec3(1.0), f); float a = clamp(f * uRim + (1.0 - up) * uShade * (1.0 - f), 0.0, 1.0); vec3 rc = vec3(1.0, 0.82, 0.25) * (0.55 + 0.45 * up); gl_FragColor = vec4(mix(col, rc, uReveal), mix(a, 1.0, uReveal)); }'
+      uniforms: Object.assign({uRim: {value: .16}, uShade: {value: .18}, uPow: {value: 4}, uReveal: {value: 0}}, D),
+      vertexShader: VS,
+      fragmentShader: OCC + 'uniform float uRim; uniform float uShade; uniform float uPow; uniform float uReveal; varying vec3 vN; varying vec3 vV; void main(){ if (occluded()) discard; vec3 n = normalize(vN); float f = pow(1.0 - max(dot(n, normalize(vV)), 0.0), uPow); float up = n.y * 0.5 + 0.5; vec3 col = mix(vec3(0.0), vec3(1.0), f); float a = clamp(f * uRim + (1.0 - up) * uShade * (1.0 - f), 0.0, 1.0); vec3 rc = vec3(1.0, 0.82, 0.25) * (0.55 + 0.45 * up); gl_FragColor = vec4(mix(col, rc, uReveal), mix(a, 1.0, uReveal)); }'
     });
     const depthMat = new THREE.MeshBasicMaterial({colorWrite: false});
-    eyeMat = new THREE.MeshBasicMaterial({color: 0x101413, transparent: true, opacity: .8});
+    eyeMat = new THREE.ShaderMaterial({
+      transparent: true,
+      uniforms: Object.assign({uOpacity: {value: .75}}, D),
+      vertexShader: VS,
+      fragmentShader: OCC + 'uniform float uOpacity; void main(){ if (occluded()) discard; gl_FragColor = vec4(0.06, 0.08, 0.075, uOpacity); }'
+    });
 
     group = new THREE.Group(); group.visible = false; scene.add(group);
     const sphere = new THREE.SphereGeometry(1, 28, 20);
@@ -127,7 +141,12 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
     gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(.55, 'rgba(0,0,0,.55)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
-    shadowMat = new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: .36});
+    shadowMat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: Object.assign({uMap: {value: new THREE.CanvasTexture(c)}, uOpacity: {value: .26}}, D),
+      vertexShader: VS,
+      fragmentShader: OCC + 'uniform sampler2D uMap; uniform float uOpacity; varying vec2 vUv; void main(){ if (occluded()) discard; gl_FragColor = vec4(0.0, 0.0, 0.0, texture2D(uMap, vUv).a * uOpacity); }'
+    });
     const sh = new THREE.Mesh(new THREE.PlaneGeometry(3, 3), shadowMat);
     sh.rotation.x = -Math.PI / 2; sh.position.y = .03; sh.renderOrder = 1;
     group.add(sh);
@@ -162,7 +181,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     group.visible = true;
     bodyMat.uniforms.uRim.value = L.rim; bodyMat.uniforms.uShade.value = L.shade;
     bodyMat.uniforms.uPow.value = L.pow; bodyMat.uniforms.uReveal.value = 0;
-    eyeMat.opacity = L.eye; shadowMat.opacity = L.shadow;
+    eyeMat.uniforms.uOpacity.value = L.eye; shadowMat.uniforms.uOpacity.value = L.shadow;
     const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(c.quat);
     R = {
       level, r: L.r, flat, base: group.scale.clone(),
@@ -180,7 +199,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
 
   function finish(found){
     R.done = true; R.end = performance.now(); phase = 'done';
-    bodyMat.uniforms.uReveal.value = 1; eyeMat.opacity = 1;
+    bodyMat.uniforms.uReveal.value = 1; eyeMat.uniforms.uOpacity.value = 1;
     const t = elapsed(R.end), rank = t <= 15 ? 'S' : t <= 40 ? 'A' : t <= 90 ? 'B' : 'C';
     $('status').innerHTML = found
       ? '見つけた。ランク <b>' + rank + '</b>、ミス ' + R.misses + '回' + (R.flat ? '、ぺたんこポーズ' : '')
@@ -221,6 +240,8 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
         if (res.length){ const p = res[0].getPose(refSpace); if (p) addCandidate(p); }
       }
     }
+    if (vp && session && session.depthUsage && depthWanted) updateDepth(frame, vp.views[0]);
+    D.uUseDepth.value = depthReady && depthWanted ? 1 : 0;
     const now = performance.now();
     if (phase === 'scan'){
       $('status').textContent = '床や机、壁をゆっくり映してください（' + Math.min(cands.length, NEED) + '/' + NEED + '）';
@@ -244,6 +265,26 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     renderer.render(scene, camera);
   }
 
+  function updateDepth(frame, view){
+    try {
+      const di = frame.getDepthInformation(view);
+      if (!di) return;
+      const bytes = new Uint8Array(di.data);
+      if (!depthTex || depthTex.image.width !== di.width || depthTex.image.height !== di.height){
+        if (depthTex) depthTex.dispose();
+        depthTex = new THREE.DataTexture(bytes, di.width, di.height, THREE.LuminanceAlphaFormat, THREE.UnsignedByteType);
+        depthTex.minFilter = depthTex.magFilter = THREE.NearestFilter;
+        D.uDepth.value = depthTex;
+      } else depthTex.image.data = bytes;
+      depthTex.needsUpdate = true;
+      D.uDepthUv.value.fromArray(di.normDepthBufferFromNormView.matrix);
+      D.uRaw.value = di.rawValueToMeters;
+      const vpt = session.renderState.baseLayer.getViewport(view);
+      D.uRes.value.set(vpt.width, vpt.height);
+      if (!depthReady){ depthReady = true; $('occ').hidden = false; }
+    } catch (_) { depthWanted = false; depthReady = false; $('occ').hidden = true; }
+  }
+
   async function start(){
     $('err').textContent = '';
     if (!navigator.xr){ $('err').textContent = 'このブラウザはARに対応していません。AndroidのChromeで開いてください。'; return; }
@@ -253,7 +294,8 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     if (!renderer) build();
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay'], domOverlay: {root: $('ui')}
+        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'depth-sensing'], domOverlay: {root: $('ui')},
+        depthSensing: {usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha']}
       });
     } catch (err) {
       $('err').textContent = 'ARを開始できませんでした。カメラを許可して、もう一度押してください。（原因: ' + (err.name || 'Error') + ' / ' + (err.message || '') + '）';
@@ -281,6 +323,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
       $('ui').classList.remove('on'); $('intro').hidden = false;
     });
     cands = []; R = null; phase = 'scan'; group.visible = false;
+    depthReady = false; depthWanted = true; $('occ').hidden = true; $('occ').textContent = '物かげ ON';
     $('time').textContent = '0.0秒'; $('big').textContent = '';
     $('hint').hidden = $('giveup').hidden = $('again').hidden = true;
     $('intro').hidden = true; $('ui').classList.add('on');
@@ -293,6 +336,10 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     if (!R) return;
     if (!R.done) R.penalty += 5;
     flash(direction());
+  });
+  $('occ').addEventListener('click', () => {
+    depthWanted = !depthWanted;
+    $('occ').textContent = depthWanted ? '物かげ ON' : '物かげ OFF';
   });
   $('giveup').addEventListener('click', () => { if (R && !R.done) finish(false); });
   $('again').addEventListener('click', () => { if (cands.length) hide(); });
