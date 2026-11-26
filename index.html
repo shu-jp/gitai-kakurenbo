@@ -71,9 +71,9 @@ video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
   const VFOV = 62 * RAD;   // 縦持ち時の縦方向の画角（機種で差があるので調整点）
 
   const LV = {
-    easy:   {size:.11,  shift:.40, shade:.26,  line:.60, eye:.95, breath:.022, open:t => (t % 3000) > 160},
-    normal: {size:.075, shift:.20, shade:.13,  line:.24, eye:.75, breath:.012, open:t => (t % 3200) < 1300},
-    hard:   {size:.05,  shift:.09, shade:.055, line:.07, eye:.60, breath:0,    open:t => (t % 3800) < 420}
+    easy:   {size:.11,  shift:.40, shade:.30, line:.60, eye:.95, breath:.022, shadow:.50, bulge:1.40, open:t => (t % 3000) > 160},
+    normal: {size:.075, shift:.20, shade:.20, line:.24, eye:.75, breath:.014, shadow:.34, bulge:1.25, open:t => (t % 3200) < 1300},
+    hard:   {size:.05,  shift:.09, shade:.11, line:.07, eye:.60, breath:.006, shadow:.18, bulge:1.12, open:t => (t % 3800) < 420}
   };
   const POSES = [
     {name:'ふつう', rot:0, sy:1}, {name:'さかさま', rot:Math.PI, sy:1},
@@ -145,6 +145,13 @@ video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
 
   function critter(t, p){
     const L = LV[R.level], br = R.done ? 1 : 1 + Math.sin(t / 700) * L.breath;
+    // 接地影。足もとに落として「そこに居る」感じを出す
+    ctx.save();
+    ctx.translate(p.x, p.y + p.r * R.sy * .92); ctx.scale(p.r * 1.25, p.r * .26);
+    const sg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    sg.addColorStop(0, 'rgba(0,0,0,' + L.shadow + ')'); sg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(0, 0, 1, 0, TAU); ctx.fill();
+    ctx.restore();
     ctx.save();
     ctx.translate(p.x, p.y); ctx.rotate(R.rot); ctx.scale(p.r * br, p.r * R.sy * br);
     ctx.lineWidth = .09; ctx.lineJoin = 'round';
@@ -155,9 +162,13 @@ video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
     if (R.reveal){ ctx.fillStyle = '#ffd23f'; ctx.fillRect(0, 0, cw, ch); }
     else {
       // 背後のライブ映像を少しずらして体に貼る
+      // 背後の映像を拡大して貼る。ガラス玉ごしのように歪み、立体物に見える
+      ctx.translate(p.x, p.y); ctx.scale(L.bulge, L.bulge); ctx.translate(-p.x, -p.y);
       drawVideo(R.ax * p.r, R.ay * p.r);
-      const g = ctx.createRadialGradient(p.x - p.r * .3, p.y - p.r * .4, p.r * .1, p.x, p.y, p.r * 1.3);
-      g.addColorStop(0, 'rgba(255,255,255,' + L.shade + ')'); g.addColorStop(1, 'rgba(0,0,0,' + L.shade + ')');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const g = ctx.createRadialGradient(p.x - p.r * .35, p.y - p.r * .45, p.r * .05, p.x, p.y + p.r * .2, p.r * 1.25);
+      g.addColorStop(0, 'rgba(255,255,255,' + L.shade + ')'); g.addColorStop(.55, 'rgba(0,0,0,0)');
+      g.addColorStop(1, 'rgba(0,0,0,' + L.shade * 1.6 + ')');
       ctx.fillStyle = g; ctx.fillRect(0, 0, cw, ch);
     }
     ctx.setTransform(m);
