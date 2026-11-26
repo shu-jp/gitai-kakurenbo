@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>擬態かくれんぼ ライブ版</title>
+<style>
+:root{
+  color-scheme: dark;
+  --ink:#16211f; --panel:rgba(22,33,31,.82); --line:#35493f;
+  --paper:#eef1e6; --muted:#b9c6be; --mark:#ffd23f;
+  --font:"Hiragino Maru Gothic ProN","Hiragino Sans","Yu Gothic",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden}
+body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:15px;line-height:1.5;-webkit-tap-highlight-color:transparent}
+video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+#cv{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#top,#bottom{position:absolute;left:0;right:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;background:var(--panel)}
+#top{top:0;justify-content:space-between}
+#bottom{bottom:0;padding-bottom:16px}
+#time{font-family:ui-monospace,Menlo,monospace;font-size:22px;font-variant-numeric:tabular-nums;min-width:4.4em}
+#status{flex:1;min-width:8em;font-size:13px;color:var(--muted)}
+#status b{color:var(--mark)}
+.seg{display:flex;border:1.5px solid var(--line);border-radius:999px;overflow:hidden}
+.seg button{font:inherit;font-weight:700;font-size:13px;color:var(--muted);background:transparent;border:0;padding:6px 12px}
+.seg button[aria-pressed="true"]{background:var(--mark);color:var(--ink)}
+.btn{font:inherit;font-weight:700;font-size:14px;border-radius:11px;border:1.5px solid var(--line);background:var(--ink);color:var(--paper);padding:9px 12px}
+.btn.main{background:var(--mark);border-color:var(--mark);color:var(--ink)}
+.btn[hidden]{display:none}
+#intro{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px;background:var(--ink)}
+#intro[hidden]{display:none}
+#intro h1{font-size:24px;margin:0}
+#intro p{margin:0;max-width:32em;color:var(--muted)}
+#intro .btn{align-self:flex-start;font-size:17px;padding:13px 20px}
+#err{color:#ff6b5e}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="cv"></canvas>
+
+<div id="top">
+  <div id="time">0.0秒</div>
+  <div class="seg" role="group" aria-label="むずかしさ">
+    <button type="button" id="lv-easy" data-lv="easy" aria-pressed="false">やさしい</button>
+    <button type="button" id="lv-normal" data-lv="normal" aria-pressed="true">ふつう</button>
+    <button type="button" id="lv-hard" data-lv="hard" aria-pressed="false">むずい</button>
+  </div>
+</div>
+
+<div id="bottom">
+  <div id="status">まわりを見回して、違和感をタップ</div>
+  <button type="button" class="btn" id="hint">ヒント +5秒</button>
+  <button type="button" class="btn" id="giveup">降参</button>
+  <button type="button" class="btn main" id="again" hidden>もう一回</button>
+</div>
+
+<div id="intro">
+  <h1>擬態かくれんぼ ライブ版</h1>
+  <p>カメラを開くと、まわり360°のどこか一方向に1体かくれます。スマホを縦に持って見回し、違和感を見つけたらタップ。</p>
+  <p id="err"></p>
+  <button type="button" class="btn main" id="start">カメラを開く</button>
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const cv = $('cv'), ctx = cv.getContext('2d'), video = $('v');
+  const TAU = Math.PI * 2, RAD = Math.PI / 180;
+  const VFOV = 62 * RAD;   // 縦持ち時の縦方向の画角（機種で差があるので調整点）
+
+  const LV = {
+    easy:   {size:.11,  shift:.40, shade:.26,  line:.60, eye:.95, breath:.022, open:t => (t % 3000) > 160},
+    normal: {size:.075, shift:.20, shade:.13,  line:.24, eye:.75, breath:.012, open:t => (t % 3200) < 1300},
+    hard:   {size:.05,  shift:.09, shade:.055, line:.07, eye:.60, breath:0,    open:t => (t % 3800) < 420}
+  };
+  const POSES = [
+    {name:'ふつう', rot:0, sy:1}, {name:'さかさま', rot:Math.PI, sy:1},
+    {name:'ななめ', rot:.5, sy:1}, {name:'ななめ', rot:-.5, sy:1}, {name:'ぺたんこ', rot:0, sy:.62}
+  ];
+  const SHAPE = new Path2D();
+  SHAPE.ellipse(0, 0, 1, .88, 0, 0, TAU);
+  SHAPE.moveTo(-.32, -.72); SHAPE.arc(-.62, -.72, .3, 0, TAU);
+  SHAPE.moveTo(.92, -.72);  SHAPE.arc(.62, -.72, .3, 0, TAU);
+  SHAPE.moveTo(1.17, .55);  SHAPE.arc(.95, .55, .22, 0, TAU);
+
+  let cw = 0, ch = 0, level = 'normal', R = null, marks = [];
+  let yaw = 0, pitch = 0, hasPose = false, running = false;
+
+  function resize(){
+    const d = Math.min(2, window.devicePixelRatio || 1);
+    cw = cv.width = Math.round(cv.clientWidth * d);
+    ch = cv.height = Math.round(cv.clientHeight * d);
+  }
+  addEventListener('resize', resize);
+
+  const wrap = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
+
+  // 端末の向きから、背面カメラが向いている方角（yaw）と仰角（pitch）を出す
+  function onOrient(e){
+    if (e.alpha == null || e.beta == null || e.gamma == null) return;
+    const a = e.alpha * RAD, b = e.beta * RAD, g = e.gamma * RAD;
+    const sA = Math.sin(a), cA = Math.cos(a), sB = Math.sin(b), cB = Math.cos(b), sG = Math.sin(g), cG = Math.cos(g);
+    const fx = -(cG * sA * sB + cA * sG), fy = -(sA * sG - cA * cG * sB), fz = -(cB * cG);
+    const ny = Math.atan2(fx, fy), np = Math.asin(Math.max(-1, Math.min(1, fz)));
+    if (!hasPose){ yaw = ny; pitch = np; hasPose = true; }
+    else { yaw = wrap(yaw + wrap(ny - yaw) * .35); pitch += (np - pitch) * .35; }
+  }
+
+  function drawVideo(ox, oy){
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return;
+    const s = Math.max(cw / vw, ch / vh);
+    ctx.drawImage(video, (cw - vw * s) / 2 + ox, (ch - vh * s) / 2 + oy, vw * s, vh * s);
+  }
+
+  function newRound(){
+    const L = LV[level], p = POSES[Math.random() * POSES.length | 0], a = Math.random() * TAU;
+    R = {
+      level, rot: p.rot, sy: p.sy, pose: p.name,
+      // 今向いている方向から60〜300°離れた方角に置く
+      tyaw: wrap(yaw + (60 + Math.random() * 240) * RAD),
+      tpitch: (-18 + Math.random() * 30) * RAD,
+      // センサーが無い端末では画面内に固定
+      sx: .15 + Math.random() * .7, sy2: .2 + Math.random() * .6,
+      ax: Math.cos(a) * L.shift, ay: Math.sin(a) * L.shift,
+      start: performance.now(), end: 0, penalty: 0, misses: 0,
+      done: false, reveal: false, hintUntil: 0, hintText: ''
+    };
+    marks = [];
+    $('hint').hidden = $('giveup').hidden = false; $('again').hidden = true;
+    $('status').textContent = hasPose ? 'まわりを見回して、違和感をタップ' : '動きセンサーが使えないため、画面内に固定で出しています';
+  }
+
+  // 画面上の位置。見えていなければ null
+  function locate(){
+    const r = LV[R.level].size * Math.min(cw, ch);
+    if (!hasPose) return {x: R.sx * cw, y: R.sy2 * ch, r, dy: 0, dp: 0};
+    const dy = wrap(R.tyaw - yaw), dp = R.tpitch - pitch, f = (ch / 2) / Math.tan(VFOV / 2);
+    if (Math.abs(dy) > 1.3 || Math.abs(dp) > 1.3) return {x: null, r, dy, dp};
+    return {x: cw / 2 + f * Math.tan(dy), y: ch / 2 - f * Math.tan(dp), r, dy, dp};
+  }
+  const onScreen = p => p.x != null && p.x > -p.r && p.x < cw + p.r && p.y > -p.r && p.y < ch + p.r;
+
+  function critter(t, p){
+    const L = LV[R.level], br = R.done ? 1 : 1 + Math.sin(t / 700) * L.breath;
+    ctx.save();
+    ctx.translate(p.x, p.y); ctx.rotate(R.rot); ctx.scale(p.r * br, p.r * R.sy * br);
+    ctx.lineWidth = .09; ctx.lineJoin = 'round';
+    ctx.strokeStyle = R.reveal ? 'rgba(22,33,31,1)' : 'rgba(18,24,22,' + L.line + ')';
+    ctx.stroke(SHAPE); ctx.clip(SHAPE);
+    const m = ctx.getTransform();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (R.reveal){ ctx.fillStyle = '#ffd23f'; ctx.fillRect(0, 0, cw, ch); }
+    else {
+      // 背後のライブ映像を少しずらして体に貼る
+      drawVideo(R.ax * p.r, R.ay * p.r);
+      const g = ctx.createRadialGradient(p.x - p.r * .3, p.y - p.r * .4, p.r * .1, p.x, p.y, p.r * 1.3);
+      g.addColorStop(0, 'rgba(255,255,255,' + L.shade + ')'); g.addColorStop(1, 'rgba(0,0,0,' + L.shade + ')');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, cw, ch);
+    }
+    ctx.setTransform(m);
+    const open = R.reveal || L.open(t), ea = R.reveal ? 1 : L.eye;
+    for (const ex of [-.34, .34]){
+      if (open){
+        ctx.fillStyle = 'rgba(16,20,19,' + ea + ')'; ctx.beginPath(); ctx.arc(ex, -.08, .1, 0, TAU); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,' + ea * .8 + ')'; ctx.beginPath(); ctx.arc(ex + .03, -.115, .032, 0, TAU); ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(16,20,19,' + ea * .45 + ')'; ctx.lineWidth = .035;
+        ctx.beginPath(); ctx.moveTo(ex - .09, -.08); ctx.lineTo(ex + .09, -.08); ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  const elapsed = now => R ? ((R.done ? R.end : now) - R.start) / 1000 + R.penalty : 0;
+
+  function frame(now){
+    if (!running) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0e1614'; ctx.fillRect(0, 0, cw, ch);
+    drawVideo(0, 0);
+    const u = Math.min(cw, ch);
+    if (R){
+      const p = locate();
+      if (onScreen(p)){
+        critter(now, p);
+        if (R.done){
+          const k = (now % 1400) / 1400;
+          ctx.strokeStyle = 'rgba(255,210,63,' + (1 - k) + ')'; ctx.lineWidth = u * .008;
+          ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (1.6 + k * 1.4), 0, TAU); ctx.stroke();
+        }
+      }
+      if (now < R.hintUntil){
+        ctx.font = '700 ' + Math.round(u * .07) + 'px sans-serif'; ctx.textAlign = 'center';
+        ctx.lineWidth = u * .012; ctx.strokeStyle = 'rgba(22,33,31,.9)'; ctx.fillStyle = '#ffd23f';
+        ctx.strokeText(R.hintText, cw / 2, ch / 2); ctx.fillText(R.hintText, cw / 2, ch / 2);
+      }
+      $('time').textContent = elapsed(now).toFixed(1) + '秒';
+    }
+    marks = marks.filter(k => now - k.t < 900);
+    for (const k of marks){
+      const a = 1 - (now - k.t) / 900, z = u * .025;
+      ctx.strokeStyle = 'rgba(255,107,94,' + a + ')'; ctx.lineWidth = u * .008; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(k.x - z, k.y - z); ctx.lineTo(k.x + z, k.y + z);
+      ctx.moveTo(k.x + z, k.y - z); ctx.lineTo(k.x - z, k.y + z); ctx.stroke();
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function finish(found){
+    R.done = true; R.reveal = true; R.end = performance.now();
+    const t = elapsed(R.end), rank = t <= 10 ? 'S' : t <= 25 ? 'A' : t <= 50 ? 'B' : 'C';
+    $('status').innerHTML = found
+      ? '見つけた。ランク <b>' + rank + '</b>、ミス ' + R.misses + '回、ポーズは' + R.pose
+      : '黄色く光っている方向にいます。ポーズは' + R.pose;
+    $('hint').hidden = $('giveup').hidden = true; $('again').hidden = false;
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    if (!R || R.done) return;
+    const b = cv.getBoundingClientRect();
+    const x = (e.clientX - b.left) / b.width * cw, y = (e.clientY - b.top) / b.height * ch;
+    const p = locate(), reach = Math.max(p.r * 1.35, Math.min(cw, ch) * .06);
+    if (onScreen(p) && Math.hypot(x - p.x, y - p.y) <= reach) finish(true);
+    else { R.misses++; R.penalty += 3; marks.push({x, y, t: performance.now()}); $('status').textContent = 'はずれ。+3秒'; }
+  });
+
+  $('hint').addEventListener('click', () => {
+    if (!R || R.done) return;
+    const p = locate();
+    R.penalty += 5; R.hintUntil = performance.now() + 2200;
+    if (onScreen(p)) R.hintText = 'この画面の中';
+    else if (Math.abs(p.dy) > 25 * RAD) R.hintText = p.dy > 0 ? '右へ →' : '← 左へ';
+    else R.hintText = p.dp > 0 ? '上へ ↑' : '下へ ↓';
+  });
+  $('giveup').addEventListener('click', () => { if (R && !R.done) finish(false); });
+  $('again').addEventListener('click', newRound);
+  document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => {
+    level = b.dataset.lv;
+    document.querySelectorAll('.seg button').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+    if (R) newRound();
+  }));
+
+  $('start').addEventListener('click', async () => {
+    $('err').textContent = '';
+    // iOSは動きセンサーの許可をタップ直後に求める必要がある
+    try {
+      if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function'){
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res === 'granted') addEventListener('deviceorientation', onOrient);
+      } else addEventListener('deviceorientation', onOrient);
+    } catch (_) {}
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('nohttps');
+      const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}}, audio: false});
+      video.srcObject = stream;
+      await video.play();
+    } catch (err) {
+      $('err').textContent = err.message === 'nohttps'
+        ? 'カメラはHTTPSのページでしか開けません。HTTPSのサーバーに置いて開いてください。'
+        : 'カメラを開けませんでした。ブラウザの設定でカメラを許可して、もう一度押してください。（原因: ' + (err.name || 'Error') + ' / ' + (err.message || '') + ' / ' + location.protocol + '）';
+      return;
+    }
+    $('intro').hidden = true;
+    resize(); running = true;
+    // 向きの初期値が届くのを少し待ってから隠す
+    setTimeout(newRound, 600);
+    requestAnimationFrame(frame);
+  });
+})();
+</script>
+</body>
+</html>
