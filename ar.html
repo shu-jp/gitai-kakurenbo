@@ -43,6 +43,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
   <p>床や机、壁をゆっくり映すと、見つけた面のどこかに1体がかくれます。歩いて近づいて、見つけたらタップ。</p>
   <p id="err"></p>
   <button type="button" class="btn main" id="start">ARを始める</button>
+  <button type="button" class="btn" id="startDepth">物かげありで始める（実験中）</button>
 </div>
 
 <div id="ui">
@@ -230,8 +231,18 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     else { R.misses++; R.penalty += 3; $('status').textContent = 'はずれ。+3秒'; }
   }
 
+  let tick = 0, loopErr = '';
   function loop(time, frame){
     if (!frame || !refSpace) return;
+    try { step(frame); }
+    catch (err) {
+      const msg = 'エラー: ' + (err.name || '') + ' ' + (err.message || '');
+      if (msg !== loopErr){ loopErr = msg; $('dbg').textContent = msg; }
+    }
+    try { renderer.render(scene, camera); } catch (_) {}
+  }
+  function step(frame){
+    tick++;
     const vp = frame.getViewerPose(refSpace);
     if (vp){
       viewInv.fromArray(vp.transform.inverse.matrix);
@@ -241,7 +252,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
         if (res.length){ const p = res[0].getPose(refSpace); if (p) addCandidate(p); }
       }
     }
-    if (vp && hasDepth && depthWanted) updateDepth(frame, vp.views[0]);
+    if (vp && hasDepth && depthWanted && tick % 3 === 0) updateDepth(frame, vp.views[0]);
     D.uUseDepth.value = depthReady && depthWanted ? 1 : 0;
     const now = performance.now();
     if (phase === 'scan'){
@@ -263,7 +274,6 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
       $('time').textContent = elapsed(now).toFixed(1) + '秒';
       if (now > R.bigUntil) $('big').textContent = '';
     }
-    renderer.render(scene, camera);
   }
 
   function updateDepth(frame, view){
@@ -308,7 +318,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     }
   }
 
-  async function start(){
+  async function start(useDepth){
     $('err').textContent = '';
     if (!navigator.xr){ $('err').textContent = 'このブラウザはARに対応していません。AndroidのChromeで開いてください。'; return; }
     let ok = false;
@@ -317,8 +327,9 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     if (!renderer) build();
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'depth-sensing'], domOverlay: {root: $('ui')},
-        depthSensing: {usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha']}
+        requiredFeatures: ['hit-test'], domOverlay: {root: $('ui')},
+        optionalFeatures: useDepth ? ['dom-overlay', 'depth-sensing'] : ['dom-overlay'],
+        ...(useDepth ? {depthSensing: {usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha']}} : {})
       });
     } catch (err) {
       $('err').textContent = 'ARを開始できませんでした。カメラを許可して、もう一度押してください。（原因: ' + (err.name || 'Error') + ' / ' + (err.message || '') + '）';
@@ -348,15 +359,16 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     cands = []; R = null; phase = 'scan'; group.visible = false;
     depthReady = false; depthWanted = true; $('occ').hidden = true; $('occ').textContent = '物かげ ON';
     hasDepth = false;
-    try { hasDepth = !!session.depthUsage; } catch (_) {}
-    $('dbg').textContent = hasDepth ? '奥行き: 準備中' : '奥行き: この端末は非対応';
+    if (useDepth){ try { hasDepth = !!session.depthUsage; } catch (_) {} }
+    $('dbg').textContent = !useDepth ? '' : hasDepth ? '奥行き: 準備中' : '奥行き: この端末は非対応';
     $('time').textContent = '0.0秒'; $('big').textContent = '';
     $('hint').hidden = $('giveup').hidden = $('again').hidden = true;
     $('intro').hidden = true; $('ui').classList.add('on');
     renderer.setAnimationLoop(loop);
   }
 
-  $('start').addEventListener('click', start);
+  $('start').addEventListener('click', () => start(false));
+  $('startDepth').addEventListener('click', () => start(true));
   $('exit').addEventListener('click', () => { if (session) session.end(); });
   $('hint').addEventListener('click', () => {
     if (!R) return;
