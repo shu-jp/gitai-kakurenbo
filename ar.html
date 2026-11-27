@@ -89,6 +89,8 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
     uRes: {value: new THREE.Vector2(1, 1)}, uUseDepth: {value: 0}
   };
   const projM = new THREE.Matrix4(), vInvM = new THREE.Matrix4();
+  const viewInv = new THREE.Matrix4(), viewPos = new THREE.Vector3();
+  const tmpM = new THREE.Matrix4(), tmpS = new THREE.Vector3();
   const VS = 'varying vec3 vN; varying vec3 vV; varying vec2 vUv; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); vUv = uv; gl_Position = projectionMatrix * mv; }';
   const OCC = 'uniform sampler2D uMask; uniform vec4 uBox; uniform vec2 uRes; uniform float uUseDepth; float vis(){ if (uUseDepth < 0.5) return 1.0; vec2 v = vec2(gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y); vec2 m = clamp((v - uBox.xy) / uBox.zw, 0.0, 1.0); return 1.0 - texture2D(uMask, m).r; } ';
 
