@@ -83,6 +83,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
   let level = 'normal', cands = [], R = null, phase = 'idle';
   let hasDepth = false, depthReady = false, depthWanted = true, maskTex = null;
   const MN = 24, maskData = new Uint8Array(MN * MN * 4);
+  const rawOcc = new Uint8Array(MN * MN), smooth = new Float32Array(MN * MN);
   // 物かげ判定。キャラの周りだけ実世界の奥行きを調べ、手前に物がある所を消すマスクを作る
   const D = {
     uMask: {value: null}, uBox: {value: new THREE.Vector4(0, 0, 1, 1)},
@@ -192,7 +193,7 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
       center: c.pos.clone().addScaledVector(normal, L.r * .85 * (flat ? .6 : 1)),
       start: performance.now(), end: 0, penalty: 0, misses: 0, done: false, bigUntil: 0
     };
-    phase = 'seek';
+    phase = 'seek'; smooth.fill(0); maskData.fill(0);
     $('hint').hidden = $('giveup').hidden = false; $('again').hidden = true;
     $('status').textContent = 'かくれました。歩いてさがして、見つけたらタップ';
     flash('かくれた！');
@@ -300,16 +301,31 @@ body{background:var(--ink);color:var(--paper);font-family:var(--font);font-size:
           const cx = (v.x + 1) / 2, cy = (1 - v.y) / 2;
           const hx = 2.4 * R.r * projM.elements[0] / (2 * dist), hy = 2.4 * R.r * projM.elements[5] / (2 * dist);
           D.uBox.value.set(cx - hx, cy - hy, hx * 2, hy * 2);
-          const limit = dist - Math.max(.05, R.r * 1.2);
+          // 奥行きの誤差は距離に比例して大きくなるので、はっきり手前にある物だけを数える
+          const limit = dist - (Math.max(.12, dist * .1) + R.r);
           for (let j = 0; j < MN; j++) for (let i = 0; i < MN; i++){
             const x = cx - hx + (i + .5) / MN * hx * 2, y = cy - hy + (j + .5) / MN * hy * 2;
             let o = 0;
-            if (x >= 0 && x < 1 && y >= 0 && y < 1){ const d = di.getDepthInMeters(x, y); if (d > 0 && d < limit){ o = 255; hidden++; } }
-            const k = (j * MN + i) * 4;
+            if (x >= 0 && x < 1 && y >= 0 && y < 1){ const d = di.getDepthInMeters(x, y); if (d > 0 && d < limit) o = 1; }
+            rawOcc[j * MN + i] = o;
+          }
+          // まわりの点も同じ判定のときだけ採用し（点々のノイズを消す）、時間方向にもならす
+          for (let j = 0; j < MN; j++) for (let i = 0; i < MN; i++){
+            let n = 0, c = 0;
+            for (let dj = -1; dj <= 1; dj++) for (let di2 = -1; di2 <= 1; di2++){
+              const jj = j + dj, ii = i + di2;
+              if (jj < 0 || jj >= MN || ii < 0 || ii >= MN) continue;
+              c++; n += rawOcc[jj * MN + ii];
+            }
+            const idx = j * MN + i, target = n >= c * .7 ? 1 : 0;
+            smooth[idx] += (target - smooth[idx]) * .35;
+            const o = smooth[idx] > .5 ? 255 : 0;
+            if (o) hidden++;
+            const k = idx * 4;
             maskData[k] = maskData[k + 1] = maskData[k + 2] = o; maskData[k + 3] = 255;
           }
           txt += ' / キャラまで ' + dist.toFixed(2) + 'm / かくれ ' + Math.round(hidden / (MN * MN) * 100) + '%';
-        } else maskData.fill(0);
+        } else { maskData.fill(0); smooth.fill(0); }
         maskTex.needsUpdate = true;
       }
       $('dbg').textContent = txt;
